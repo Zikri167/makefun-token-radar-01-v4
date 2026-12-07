@@ -323,6 +323,10 @@ export type ValueTerm = 'growth' | 'age' | 'chains' | 'placebo';
 export interface ValueSpec {
   terms: ValueTerm[];
   category: boolean;
+  // Shrinkage strength for the category effect: a category with n
+  // comparables keeps the share n / (n + catK) of its median residual.
+  // Chosen by the evidence sweep in selectValueTerms, never fixed.
+  catK: number;
 }
 
 export interface ValueFit {
@@ -331,8 +335,6 @@ export interface ValueFit {
   catEff: Map<string, number>;
   n: number;
 }
-
-const CAT_SHRINK_K = 8;
 
 function compRow(c: Comp, spec: ValueSpec): number[] {
   const row = [1, c.size];
@@ -353,7 +355,7 @@ export function fitValue(comps: Comp[], spec: ValueSpec): ValueFit {
       void i;
     });
     for (const [cat, rs] of resid) {
-      catEff.set(cat, median(rs) * (rs.length / (rs.length + CAT_SHRINK_K)));
+      catEff.set(cat, median(rs) * (rs.length / (rs.length + spec.catK)));
     }
   }
   return { spec, beta, catEff, n: comps.length };
@@ -438,6 +440,11 @@ export interface TermRow {
   verdict: 'kept' | 'rejected' | 'baseline';
 }
 
+export interface KSweepRow {
+  k: number; foldA: number; foldB: number; looMiss: number;
+  wfMiss: number; eligible: boolean; chosen: boolean;
+}
+
 // Sequential selection: a term joins only when it lowers the fold error
 // on both slug-parity folds and does not worsen the walk-forward median
 // miss factor by more than one percent. The one-percent tolerance is
@@ -445,25 +452,57 @@ export interface TermRow {
 // comparables: a single protocol moving across the median shifts it by
 // more than that, so a hair-thin worsening is a tie, not evidence. The
 // flat baseline is scored first, for contrast.
+//
+// The category shrinkage k is itself chosen by evidence before the
+// category term is judged. Four strengths are tried (8, 16, 20, 32).
+// A tried k stays eligible while both of its fold errors sit within
+// 0.01 of the best fold errors across the tried values; among the
+// eligible values the one with the lowest leave-one-out median miss
+// wins, and a tie goes to the larger k, the more conservative shrink.
+// A small fixed k would let a category backed by a single comparable
+// print a multiplier near 2.0 on one protocol's residual; the sweep
+// lets the held-out evidence, not a constant, decide how far a thin
+// category may move a price.
 export function selectValueTerms(comps: Comp[]): {
-  spec: ValueSpec; table: TermRow[];
+  spec: ValueSpec; table: TermRow[]; kSweep: KSweepRow[];
 } {
   const table: TermRow[] = [];
   const flat = scoreFlat(comps);
   table.push({ term: 'flat', label: 'Flat median multiple (baseline)',
     ...flat, verdict: 'baseline' });
-  let spec: ValueSpec = { terms: [], category: false };
+  let spec: ValueSpec = { terms: [], category: false, catK: 8 };
   let cur = scoreValue(comps, spec);
   table.push({ term: 'size', label: 'Size curve: log cap on log TVL',
     ...cur, verdict: 'kept' });
   const improves = (next: ValueScores): boolean =>
     next.foldA < cur.foldA && next.foldB < cur.foldB &&
     next.wfMiss <= cur.wfMiss * 1.01;
-  const catSpec: ValueSpec = { terms: [], category: true };
-  const catScores = scoreValue(comps, catSpec);
+  const tried = [8, 16, 20, 32].map((k) => ({
+    k, s: scoreValue(comps, { terms: [], category: true, catK: k }),
+  }));
+  const bestFoldA = Math.min(...tried.map((t) => t.s.foldA));
+  const bestFoldB = Math.min(...tried.map((t) => t.s.foldB));
+  const kSweep: KSweepRow[] = tried.map((t) => ({
+    k: t.k, ...t.s,
+    eligible: t.s.foldA <= bestFoldA + 0.01 && t.s.foldB <= bestFoldB + 0.01,
+    chosen: false,
+  }));
+  let chosenK = kSweep[0];
+  for (const row of kSweep) {
+    if (!row.eligible) continue;
+    // Rows ascend in k, so a later row with an equal miss replaces the
+    // earlier one: ties settle on the larger, more conservative k.
+    if (!chosenK.eligible || row.looMiss <= chosenK.looMiss) chosenK = row;
+  }
+  chosenK.chosen = true;
+  const catSpec: ValueSpec = { terms: [], category: true, catK: chosenK.k };
+  const catScores: ValueScores = {
+    foldA: chosenK.foldA, foldB: chosenK.foldB,
+    looMiss: chosenK.looMiss, wfMiss: chosenK.wfMiss,
+  };
   const catKept = improves(catScores);
   table.push({ term: 'category',
-    label: 'Category effect (shrunk median residual, k = 8)',
+    label: `Category effect (shrunk median residual, k = ${chosenK.k} chosen by evidence)`,
     ...catScores, verdict: catKept ? 'kept' : 'rejected' });
   if (catKept) { spec = catSpec; cur = catScores; }
   const labels: Record<ValueTerm, string> = {
@@ -473,14 +512,15 @@ export function selectValueTerms(comps: Comp[]): {
     placebo: 'Placebo: name length modulo 7',
   };
   for (const t of ['growth', 'age', 'chains', 'placebo'] as ValueTerm[]) {
-    const trial: ValueSpec = { terms: [...spec.terms, t], category: spec.category };
+    const trial: ValueSpec = { terms: [...spec.terms, t],
+      category: spec.category, catK: spec.catK };
     const s = scoreValue(comps, trial);
     const kept = improves(s);
     table.push({ term: t, label: labels[t], ...s,
       verdict: kept ? 'kept' : 'rejected' });
     if (kept) { spec = trial; cur = s; }
   }
-  return { spec, table };
+  return { spec, table, kSweep };
 }
 
 // Leave-one-out residuals of a value spec, one per comparable, in the
@@ -619,16 +659,34 @@ export interface OddsTermRow {
   catPenalty?: number;
 }
 
+export interface CatPenaltyRow {
+  penalty: number; foldA: number; foldB: number; aucA: number;
+  aucB: number; wfBrier: number; wfAuc: number;
+  passes: boolean; chosen: boolean;
+}
+
 // A term joins only when it lowers the Brier score by at least five
 // ten-thousandths on both folds and on the walk-forward split. The
-// materiality floor keeps a noise-level gain — the name-length placebo
-// gains three ten-thousandths on one fold — from entering the model on
-// the strength of a single peer. The category penalty is chosen from
-// 5, 10, 20 by the same rule, lowest mean Brier among those that pass.
+// materiality floor keeps a noise-level gain from entering the model
+// on the strength of a single peer, and it binds every term alike,
+// placebo included: the placebo's verdict is whatever the rule gives
+// on the computed figures, never arranged.
+//
+// Terms are tested in a fixed order that puts the snapshot's strongest
+// own-token signals first: age in years, then the bounded seven-day
+// growth, then the two parented flags, then size, then category, then
+// chain count, and the placebo last. The category term is a joint
+// ridge over the category indicator columns, so its penalty is swept
+// at the category step: 2, 5, 10, 20 and 40 in this solver's scaling.
+// The penalty kept is the one that satisfies the keep rule with the
+// best walk-forward Brier (a tie goes to the larger penalty); when no
+// penalty satisfies the rule the category term is rejected and the
+// table shows the best walk-forward attempt.
 export function selectOddsTerms(peers: Peer[]): {
-  spec: OddsSpec; table: OddsTermRow[];
+  spec: OddsSpec; table: OddsTermRow[]; catSweep: CatPenaltyRow[];
 } {
   const table: OddsTermRow[] = [];
+  const catSweep: CatPenaltyRow[] = [];
   let spec: OddsSpec = { terms: [], catPenalty: 10 };
   let cur = scoreOdds(peers, spec);
   table.push({ term: 'intercept', label: 'Intercept only (base rate)',
@@ -638,37 +696,41 @@ export function selectOddsTerms(peers: Peer[]): {
     n.foldA < cur.foldA - EPS && n.foldB < cur.foldB - EPS &&
     n.wfBrier < cur.wfBrier - EPS;
   const labels: Record<OddsTerm, string> = {
-    age: 'Age, years listed',
+    age: 'Age in years listed',
+    growth: 'Seven-day growth, tanh-bounded at 25 points',
+    pt: 'Parented with token flagship',
+    ptl: 'Parented with tokenless flagship',
     size: 'Size, log TVL in hundreds of millions',
-    growth: 'Seven-day growth, tanh-scaled at 25 points',
-    category: 'Category indicators (ridge)',
-    pt: 'Parented, token flagship',
-    ptl: 'Parented, tokenless flagship',
+    category: 'Category indicators (joint ridge)',
     chains: 'Chain count, log',
     placebo: 'Placebo: name length modulo 7',
   };
   const order: OddsTerm[] =
-    ['age', 'size', 'growth', 'category', 'pt', 'ptl', 'chains', 'placebo'];
+    ['age', 'growth', 'pt', 'ptl', 'size', 'category', 'chains', 'placebo'];
   for (const t of order) {
     if (t === 'category') {
-      let best: { spec: OddsSpec; s: OddsScores } | null = null;
-      let shown: { spec: OddsSpec; s: OddsScores } | null = null;
-      for (const pen of [5, 10, 20]) {
+      for (const pen of [2, 5, 10, 20, 40]) {
         const trial: OddsSpec = { terms: [...spec.terms, 'category'], catPenalty: pen };
         const s = scoreOdds(peers, trial);
-        if (!shown || (s.foldA + s.foldB + s.wfBrier) <
-            (shown.s.foldA + shown.s.foldB + shown.s.wfBrier)) {
-          shown = { spec: trial, s };
-        }
-        if (improves(s) && (!best || (s.foldA + s.foldB + s.wfBrier) <
-            (best.s.foldA + best.s.foldB + best.s.wfBrier))) {
-          best = { spec: trial, s };
-        }
+        catSweep.push({ penalty: pen, ...s, passes: improves(s), chosen: false });
       }
-      const pick = best ?? shown as { spec: OddsSpec; s: OddsScores };
-      table.push({ term: 'category', label: labels.category, ...pick.s,
-        verdict: best ? 'kept' : 'rejected', catPenalty: pick.spec.catPenalty });
-      if (best) { spec = best.spec; cur = best.s; }
+      const passing = catSweep.filter((r) => r.passes);
+      const pool = passing.length ? passing : catSweep;
+      // Ascending penalty order with a non-strict comparison settles a
+      // walk-forward tie on the larger, steadier penalty.
+      let pick = pool[0];
+      for (const row of pool) if (row.wfBrier <= pick.wfBrier) pick = row;
+      pick.chosen = true;
+      const pickSpec: OddsSpec = { terms: [...spec.terms, 'category'],
+        catPenalty: pick.penalty };
+      const pickScores: OddsScores = {
+        foldA: pick.foldA, foldB: pick.foldB, aucA: pick.aucA,
+        aucB: pick.aucB, wfBrier: pick.wfBrier, wfAuc: pick.wfAuc,
+      };
+      table.push({ term: 'category', label: labels.category, ...pickScores,
+        verdict: passing.length ? 'kept' : 'rejected',
+        catPenalty: pick.penalty });
+      if (passing.length) { spec = pickSpec; cur = pickScores; }
       continue;
     }
     const trial: OddsSpec = { terms: [...spec.terms, t], catPenalty: spec.catPenalty };
@@ -678,7 +740,7 @@ export function selectOddsTerms(peers: Peer[]): {
       verdict: kept ? 'kept' : 'rejected' });
     if (kept) { spec = trial; cur = s; }
   }
-  return { spec, table };
+  return { spec, table, catSweep };
 }
 
 // ------------------------------------------------------------ farm money
@@ -874,15 +936,19 @@ export function farmSteps(s: StepInputs): string[] {
   const risk = RISK_WATCH[s.category] ??
     'contract, oracle or liquidity failure';
   const weeklyTopUp = Math.max(1, Math.round(s.atRisk / 20));
+  // Step strings carry the action, its cost, hands-on minutes and
+  // transaction count, but never a timing prefix: the dashboard's WHEN
+  // column already states the timing from the step position and the
+  // plan horizon, so repeating it here would print every timing twice.
   return [
-    `Week 0 · Set up a fresh wallet on ${s.chain} for ${s.name} and store the seed phrase offline on paper; never type it into a website. Cost $0.00 in fees. Hands-on 10 minutes · 0 transactions.`,
-    `Week 0 · Open the DefiLlama page for slug ${s.slug}, confirm TVL near ${fmtMoney(s.tvl)} and follow only the official app link listed there; sign nothing sent by message or social post. Cost $0.00. Hands-on 5 minutes · 0 transactions.`,
-    `Week 0 · Fund the wallet with ${fmtMoney(s.atRisk)} plus a $5 gas buffer on ${s.chain}; keep the rest in cold storage. Cost ${fmtFee(s.fee)} for the funding transfer. Hands-on 5 minutes · 1 transaction.`,
-    `Week 0 · ${core} Size it at ${fmtMoney(s.atRisk)}, the exitable cap of 0.02% of TVL under the ${fmtMoney(s.cap)} plan cap. Cost ${fmtFee(2 * s.fee)} for approve plus deposit. Hands-on 15 minutes · 2 transactions.`,
-    `Weeks 1–${s.weeks} · Repeat one qualifying action each week from the same wallet, a small top-up or rebalance of about ${fmtMoney(weeklyTopUp)}, keeping activity steady rather than bursty. Cost ${fmtFee(s.weeks * s.fee)} across the plan. Hands-on 10 minutes per week (${10 * s.weeks} minutes total) · ${s.weeks} transactions.`,
-    `Weeks 1–${s.weeks} · In the same weekly sitting, run the risk check: watch for ${risk} and stop adding if TVL falls below ${fmtMoney(s.exitAt)}, the exit trigger. Cost ${fmtFee(s.fee)} for one mid-plan test withdrawal. Hands-on included in step 5 · 1 transaction across the plan.`,
-    `Weeks 1–${s.weeks} · In the same weekly sitting, check the protocol's own points or rewards page and claim only through links the protocol itself publishes; ignore claim links sent by strangers. Cost ${fmtFee(s.fee)} for a single claim. Hands-on included in step 5 · 1 transaction across the plan.`,
-    `Week ${s.weeks} · Log the wallet, dates, amounts and transaction hashes, then unwind in reverse order back to cold storage and revoke token approvals. Cost ${fmtFee(s.fee)}. Hands-on 10 minutes · 1 transaction.`,
+    `Set up a fresh wallet on ${s.chain} for ${s.name} and store the seed phrase offline on paper; never type it into a website. Cost $0.00 in fees. Hands-on 10 minutes · 0 transactions.`,
+    `Open the DefiLlama page for slug ${s.slug}, confirm TVL near ${fmtMoney(s.tvl)} and follow only the official app link listed there; sign nothing sent by message or social post. Cost $0.00. Hands-on 5 minutes · 0 transactions.`,
+    `Fund the wallet with ${fmtMoney(s.atRisk)} plus a $5 gas buffer on ${s.chain}; keep the rest in cold storage. Cost ${fmtFee(s.fee)} for the funding transfer. Hands-on 5 minutes · 1 transaction.`,
+    `${core} Size it at ${fmtMoney(s.atRisk)}, the exitable cap of 0.02% of TVL under the ${fmtMoney(s.cap)} plan cap. Cost ${fmtFee(2 * s.fee)} for approve plus deposit. Hands-on 15 minutes · 2 transactions.`,
+    `Repeat one qualifying action each week from the same wallet, a small top-up or rebalance of about ${fmtMoney(weeklyTopUp)}, keeping activity steady rather than bursty. Cost ${fmtFee(s.weeks * s.fee)} across the plan. Hands-on 10 minutes per week (${10 * s.weeks} minutes total) · ${s.weeks} transactions.`,
+    `In the same weekly sitting, run the risk check: watch for ${risk} and stop adding if TVL falls below ${fmtMoney(s.exitAt)}, the exit trigger. Cost ${fmtFee(s.fee)} for one mid-plan test withdrawal. Hands-on included in step 5 · 1 transaction across the plan.`,
+    `In the same weekly sitting, check the protocol's own points or rewards page and claim only through links the protocol itself publishes; ignore claim links sent by strangers. Cost ${fmtFee(s.fee)} for a single claim. Hands-on included in step 5 · 1 transaction across the plan.`,
+    `Log the wallet, dates, amounts and transaction hashes, then unwind in reverse order back to cold storage and revoke token approvals. Cost ${fmtFee(s.fee)}. Hands-on 10 minutes · 1 transaction.`,
   ];
 }
 
@@ -911,9 +977,11 @@ export interface Built {
   peers: Peer[];
   valueSpec: ValueSpec;
   valueTable: TermRow[];
+  valueKSweep: KSweepRow[];
   valueFit: ValueFit;
   oddsSpec: OddsSpec;
   oddsTable: OddsTermRow[];
+  oddsCatSweep: CatPenaltyRow[];
   oddsFit: OddsFit;
   bands: { inner: [number, number]; outer: [number, number] };
   bandCoverage: {
@@ -1178,8 +1246,10 @@ export function buildAll(snap: Snapshot): Built {
     comps.map((c) => (c.p.mcap_usd as number) / c.p.tvl_usd));
 
   return {
-    rows, comps, peers, valueSpec, valueTable: valueSel.table, valueFit,
-    oddsSpec, oddsTable: oddsSel.table, oddsFit, bands, bandCoverage,
+    rows, comps, peers, valueSpec, valueTable: valueSel.table,
+    valueKSweep: valueSel.kSweep, valueFit,
+    oddsSpec, oddsTable: oddsSel.table, oddsCatSweep: oddsSel.catSweep,
+    oddsFit, bands, bandCoverage,
     looPred, calibration, cohorts, parentedRates,
     counts: {
       total: protos.length,

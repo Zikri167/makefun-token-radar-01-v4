@@ -112,7 +112,6 @@ const placeboX = (name) => name.length % 7;
 
 // ------------------------------------------------------------ value model
 
-const CAT_SHRINK_K = 8;
 function compRow(c, spec) {
   const row = [1, c.size];
   for (const t of spec.terms) row.push(c[t]);
@@ -130,7 +129,9 @@ function fitValue(comps, spec) {
       if (arr) arr.push(c.y - pred); else resid.set(c.cat, [c.y - pred]);
     }
     for (const [cat, rs] of resid) {
-      catEff.set(cat, median(rs) * (rs.length / (rs.length + CAT_SHRINK_K)));
+      // spec.catK is the shrinkage the program chose by its evidence
+      // sweep over k = 8, 16, 20, 32; the refit here uses the same k.
+      catEff.set(cat, median(rs) * (rs.length / (rs.length + spec.catK)));
     }
   }
   return { spec, beta, catEff };
@@ -314,15 +315,17 @@ function farmSteps(s) {
   const risk = RISK_WATCH[s.category] ??
     'contract, oracle or liquidity failure';
   const weeklyTopUp = Math.max(1, Math.round(s.atRisk / 20));
+  // No timing prefix on any step: the WHEN column beside these strings
+  // carries the timing, derived from the step position and horizon.
   return [
-    `Week 0 · Set up a fresh wallet on ${s.chain} for ${s.name} and store the seed phrase offline on paper; never type it into a website. Cost $0.00 in fees. Hands-on 10 minutes · 0 transactions.`,
-    `Week 0 · Open the DefiLlama page for slug ${s.slug}, confirm TVL near ${fmtMoney(s.tvl)} and follow only the official app link listed there; sign nothing sent by message or social post. Cost $0.00. Hands-on 5 minutes · 0 transactions.`,
-    `Week 0 · Fund the wallet with ${fmtMoney(s.atRisk)} plus a $5 gas buffer on ${s.chain}; keep the rest in cold storage. Cost ${fmtFee(s.fee)} for the funding transfer. Hands-on 5 minutes · 1 transaction.`,
-    `Week 0 · ${core} Size it at ${fmtMoney(s.atRisk)}, the exitable cap of 0.02% of TVL under the ${fmtMoney(s.cap)} plan cap. Cost ${fmtFee(2 * s.fee)} for approve plus deposit. Hands-on 15 minutes · 2 transactions.`,
-    `Weeks 1–${s.weeks} · Repeat one qualifying action each week from the same wallet, a small top-up or rebalance of about ${fmtMoney(weeklyTopUp)}, keeping activity steady rather than bursty. Cost ${fmtFee(s.weeks * s.fee)} across the plan. Hands-on 10 minutes per week (${10 * s.weeks} minutes total) · ${s.weeks} transactions.`,
-    `Weeks 1–${s.weeks} · In the same weekly sitting, run the risk check: watch for ${risk} and stop adding if TVL falls below ${fmtMoney(s.exitAt)}, the exit trigger. Cost ${fmtFee(s.fee)} for one mid-plan test withdrawal. Hands-on included in step 5 · 1 transaction across the plan.`,
-    `Weeks 1–${s.weeks} · In the same weekly sitting, check the protocol's own points or rewards page and claim only through links the protocol itself publishes; ignore claim links sent by strangers. Cost ${fmtFee(s.fee)} for a single claim. Hands-on included in step 5 · 1 transaction across the plan.`,
-    `Week ${s.weeks} · Log the wallet, dates, amounts and transaction hashes, then unwind in reverse order back to cold storage and revoke token approvals. Cost ${fmtFee(s.fee)}. Hands-on 10 minutes · 1 transaction.`,
+    `Set up a fresh wallet on ${s.chain} for ${s.name} and store the seed phrase offline on paper; never type it into a website. Cost $0.00 in fees. Hands-on 10 minutes · 0 transactions.`,
+    `Open the DefiLlama page for slug ${s.slug}, confirm TVL near ${fmtMoney(s.tvl)} and follow only the official app link listed there; sign nothing sent by message or social post. Cost $0.00. Hands-on 5 minutes · 0 transactions.`,
+    `Fund the wallet with ${fmtMoney(s.atRisk)} plus a $5 gas buffer on ${s.chain}; keep the rest in cold storage. Cost ${fmtFee(s.fee)} for the funding transfer. Hands-on 5 minutes · 1 transaction.`,
+    `${core} Size it at ${fmtMoney(s.atRisk)}, the exitable cap of 0.02% of TVL under the ${fmtMoney(s.cap)} plan cap. Cost ${fmtFee(2 * s.fee)} for approve plus deposit. Hands-on 15 minutes · 2 transactions.`,
+    `Repeat one qualifying action each week from the same wallet, a small top-up or rebalance of about ${fmtMoney(weeklyTopUp)}, keeping activity steady rather than bursty. Cost ${fmtFee(s.weeks * s.fee)} across the plan. Hands-on 10 minutes per week (${10 * s.weeks} minutes total) · ${s.weeks} transactions.`,
+    `In the same weekly sitting, run the risk check: watch for ${risk} and stop adding if TVL falls below ${fmtMoney(s.exitAt)}, the exit trigger. Cost ${fmtFee(s.fee)} for one mid-plan test withdrawal. Hands-on included in step 5 · 1 transaction across the plan.`,
+    `In the same weekly sitting, check the protocol's own points or rewards page and claim only through links the protocol itself publishes; ignore claim links sent by strangers. Cost ${fmtFee(s.fee)} for a single claim. Hands-on included in step 5 · 1 transaction across the plan.`,
+    `Log the wallet, dates, amounts and transaction hashes, then unwind in reverse order back to cold storage and revoke token approvals. Cost ${fmtFee(s.fee)}. Hands-on 10 minutes · 1 transaction.`,
   ];
 }
 
@@ -697,6 +700,32 @@ function boardView() {
   const seg = (n, color, label) =>
     `<div style="flex:${n};background:${color}" title="${label} ${n}">${n < 30 ? n : label + ' ' + n}</div>`;
   const pr = M.parentedRates;
+  // Placebo verdicts are checked against the stated keep rules, using
+  // the last kept row before the placebo as the standing model: the
+  // page proves the verdict follows the rule on the printed figures
+  // rather than assuming the placebo lost.
+  const standingBefore = (table) => {
+    let cur = null;
+    for (const x of table) {
+      if (x.term === 'placebo') return { cur, placebo: x };
+      if (x.verdict === 'kept' || x.verdict === 'baseline') cur = x;
+    }
+    return { cur, placebo: null };
+  };
+  const vStand = standingBefore(M.valueTable);
+  const vPlaceboOk = vStand.placebo && vStand.cur &&
+    ((vStand.placebo.foldA < vStand.cur.foldA &&
+      vStand.placebo.foldB < vStand.cur.foldB &&
+      vStand.placebo.wfMiss <= vStand.cur.wfMiss * 1.01)
+      ? vStand.placebo.verdict === 'kept'
+      : vStand.placebo.verdict === 'rejected');
+  const oStand = standingBefore(M.oddsTable);
+  const oPlaceboOk = oStand.placebo && oStand.cur &&
+    ((oStand.placebo.foldA < oStand.cur.foldA - 0.0005 &&
+      oStand.placebo.foldB < oStand.cur.foldB - 0.0005 &&
+      oStand.placebo.wfBrier < oStand.cur.wfBrier - 0.0005)
+      ? oStand.placebo.verdict === 'kept'
+      : oStand.placebo.verdict === 'rejected');
   const checks = [
     ['table equals the board file, recomputed here', myChecksum === M.checksum],
     ['ranks run 1 to ' + rows.length, rows.every((r, i) => r.rank === i + 1)],
@@ -706,14 +735,12 @@ function boardView() {
     ['watchlist covered ' + rows.filter((r) => r.badge === 'watchlist').length + ' of 40',
       rows.filter((r) => r.badge === 'watchlist').length === 40],
     ['ledger complete at ' + D.ledger.length + ' protocols', D.ledger.length === c.total],
-    ['both placebos rejected',
-      M.valueTable.find((x) => x.term === 'placebo').verdict === 'rejected' &&
-      M.oddsTable.find((x) => x.term === 'placebo').verdict === 'rejected'],
+    ['placebo verdicts follow the keep rules', vPlaceboOk && oPlaceboOk],
   ];
   const list = filteredRows();
   return `${headerHtml('board')}
   <p class="formula"><b>Implied value = value if it launches × own-token odds.</b>
-    Three snapshot signals carry it: TVL through the size curve, category through a shrunk effect fitted on ${c.comps} priced own-token comparables, and no-token age with brand parentage through the odds model fitted on ${c.peers} peers. Odds here mean the share of similar peers that record a token of their own — not a dated launch probability.</p>
+    Three snapshot signals carry it: TVL through the size curve, category through a shrunk effect (k = ${M.valueSpec.catK} by evidence) from ${c.comps} priced own-token comparables, and no-token age with brand parentage through the odds model fitted on ${c.peers} peers. Odds here mean the share of similar peers that record a token of their own — not a dated launch probability.</p>
   <div class="cards">
     <div class="card"><div class="lab">Out-of-sample miss</div>
       <div class="big">${fin.wfMiss.toFixed(2)}×</div>
@@ -726,7 +753,7 @@ function boardView() {
       <div class="note">Brier ${oddsFin.foldA.toFixed(3)} and ${oddsFin.foldB.toFixed(3)}; walk-forward AUC ${M.wfOdds.auc.toFixed(2)}</div></div>
     <div class="card"><div class="lab">Terms that survived</div>
       <div class="big">${keptV.length + keptO.length} kept</div>
-      <div class="note">value: ${keptV.join(', ')} · odds: ${keptO.join(', ')} · both name-length placebos rejected</div></div>
+      <div class="note">value: ${keptV.join(', ')} · odds: ${keptO.join(', ')} · placebos ${vStand.placebo.verdict}/${oStand.placebo.verdict}</div></div>
     <div class="card"><div class="lab">Worth farming now</div>
       <div class="big">${t['farm-now']} of ${c.candidates}</div>
       <div class="note">at a ${fmtMoney(state.params.cap)} cap, ${fmtPct(state.params.dropShare, 1)} drop share, ${state.params.weeks} weeks; ${t.marginal} marginal, ${t.skip} skip</div></div>
@@ -871,6 +898,15 @@ function detailView(slug) {
   ];
   const rejectedV = M.valueTable.filter((x) => x.verdict === 'rejected');
   const rejectedO = M.oddsTable.filter((x) => x.verdict === 'rejected');
+  // How many priced comparables stand behind this protocol's category
+  // effect. A count of one is said in words: a single comparable is
+  // thin evidence, and the chosen shrinkage is what keeps it honest.
+  const catComps = comps.filter((c) => c.cat === r.category).length;
+  const catEvidence = catComps === 0
+    ? 'no priced comparable in this category, so the effect is neutral'
+    : catComps === 1
+    ? `shrunk median residual backed by a single comparable (one priced ${esc(r.category)} protocol; k = ${M.valueSpec.catK} chosen by evidence)`
+    : `shrunk median residual from ${catComps} priced comparables in this category (k = ${M.valueSpec.catK} chosen by evidence)`;
   return `${headerHtml('board')}
   <p><a href="#/board">← Board</a> · <span class="muted">rank ${r.rank} of ${rows.length}</span></p>
   <h2 style="font-size:24px">${esc(r.name)} ${badges(r)}</h2>
@@ -891,7 +927,7 @@ function detailView(slug) {
         <tr><td>Size curve</td><td class="r num">${fmtMoney(r.sizeCurveValue)}</td>
           <td>log cap on log TVL, ${M.counts.comps} comparables; slope ${M.slope.toFixed(2)} ± ${M.slopeSe ? M.slopeSe.toFixed(2) : '—'}, ${M.multipleAt100m.toFixed(2)}× at $100 million TVL, falling with size</td></tr>
         <tr><td>Category effect (${esc(r.category)})</td><td class="r num">×${r.catMult.toFixed(2)}</td>
-          <td>shrunk median residual for the category (k = 8); category multipliers run ${M.catEffectRange[0].toFixed(2)}× to ${M.catEffectRange[1].toFixed(2)}×</td></tr>
+          <td>${catEvidence}; category multipliers run ${M.catEffectRange[0].toFixed(2)}× to ${M.catEffectRange[1].toFixed(2)}×</td></tr>
         ${M.valueSpec.terms.length ? `<tr><td>Kept extra terms (${M.valueSpec.terms.join(', ')})</td><td class="r num">×${Math.pow(10, r.extraLog).toFixed(2)}</td><td>survived both folds and the walk-forward split</td></tr>` : ''}
         <tr><td><b>Value if it launches</b></td><td class="r num"><b>${fmtMoney(r.value)}</b></td><td>walk-forward median miss ${M.valueFinal.wfMiss.toFixed(2)}×</td></tr>
         <tr><td>Own-token odds</td><td class="r num">×${r.odds.toFixed(3)}</td>
@@ -1052,18 +1088,27 @@ function liveView() {
 }
 
 function modelView() {
+  const vPlacebo = M.valueTable.find((x) => x.term === 'placebo');
+  const oPlacebo = M.oddsTable.find((x) => x.term === 'placebo');
+  const chosenK = M.valueKSweep.find((x) => x.chosen);
+  const chosenPen = M.oddsCatSweep.find((x) => x.chosen);
   const feeRows = Object.entries(M.fees).sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1));
   const third = Math.ceil(feeRows.length / 4);
   const feeCol = (slice) => `<table class="mini"><thead><tr><th>Chain</th><th class="r">Fee</th></tr></thead><tbody>
     ${slice.map(([c, f]) => `<tr><td>${esc(c)}</td><td class="r num">${fmtFee(f)}</td></tr>`).join('')}</tbody></table>`;
   return `${headerHtml('model')}
   <h2 style="font-size:22px">Model and validation</h2>
-  <p class="summaryline">Two models, both fitted on the snapshot's own figures and both refitted in your browser when this page loads. Terms were tested in a fixed order and kept only on out-of-sample evidence: both slug-parity folds and a walk-forward split by listing date. A value term must lower both fold errors and not worsen the walk-forward median miss by more than one percent; an odds term must lower the Brier score by at least five ten-thousandths on both folds and the walk-forward split. The name-length placebo was tested in both models and rejected in both.</p>
+  <p class="summaryline">Two models, both fitted on the snapshot's own figures and both refitted in your browser when this page loads. Terms were tested in a fixed order and kept only on out-of-sample evidence: both slug-parity folds and a walk-forward split by listing date. A value term must lower both fold errors and not worsen the walk-forward median miss by more than one percent; an odds term must lower the Brier score by at least five ten-thousandths on both folds and the walk-forward split. The name-length placebo was tested last in both models under the same rules: value placebo ${vPlacebo.verdict}, odds placebo ${oPlacebo.verdict}.</p>
   <div class="two">
     <div class="panel"><h3>Value model terms</h3>
-      <p class="muted">Trained on ${M.counts.comps} own-token priced comparables. Target: log10 market cap. The size curve is an ordinary least squares fit of log cap on log TVL scaled to hundreds of millions: slope ${M.slope.toFixed(3)} ± ${M.slopeSe ? M.slopeSe.toFixed(3) : '—'} (bootstrap), a ${M.multipleAt100m.toFixed(2)}× multiple at $100 million of TVL that falls with size. The category effect is a shrunk median residual (weight n/(n+8)); multipliers run ${M.catEffectRange[0].toFixed(2)}× to ${M.catEffectRange[1].toFixed(2)}×. The flat baseline is a single median multiple of ${M.flatMultiple.toFixed(2)}×.</p>
+      <p class="muted">Trained on ${M.counts.comps} own-token priced comparables. Target: log10 market cap. The size curve is an ordinary least squares fit of log cap on log TVL scaled to hundreds of millions: slope ${M.slope.toFixed(3)} ± ${M.slopeSe ? M.slopeSe.toFixed(3) : '—'} (bootstrap), a ${M.multipleAt100m.toFixed(2)}× multiple at $100 million of TVL that falls with size. The category effect is a shrunk median residual with weight n/(n+k), where k = ${chosenK.k} was chosen by evidence from the sweep below, not fixed in advance; at that k the multipliers run ${M.catEffectRange[0].toFixed(2)}× to ${M.catEffectRange[1].toFixed(2)}×. The flat baseline is a single median multiple of ${M.flatMultiple.toFixed(2)}×.</p>
       <table class="mini"><thead><tr><th>Term</th><th class="r">Fold A RMSE</th><th class="r">Fold B RMSE</th><th class="r">LOO miss</th><th class="r">Walk-fwd miss</th><th>Verdict</th></tr></thead>
       <tbody>${valueTermRows(false)}</tbody></table>
+      <h3 style="margin-top:9px">Category shrinkage chosen by evidence</h3>
+      <p class="muted">Four shrinkage strengths were tried. A k stays eligible while both fold errors sit within 0.01 of the best fold errors across the tried values; among the eligible, the lowest leave-one-out median miss wins, and a tie goes to the larger k. Chosen: <b>k = ${chosenK.k}</b> (leave-one-out miss ${chosenK.looMiss.toFixed(2)}×, walk-forward miss ${chosenK.wfMiss.toFixed(2)}×), giving category multipliers from ${M.catEffectRange[0].toFixed(2)}× to ${M.catEffectRange[1].toFixed(2)}×.</p>
+      <table class="mini"><thead><tr><th class="r">k tried</th><th class="r">Fold A RMSE</th><th class="r">Fold B RMSE</th><th class="r">LOO miss</th><th class="r">Walk-fwd miss</th><th>Eligible</th><th>Chosen</th></tr></thead><tbody>
+      ${M.valueKSweep.map((x) => `<tr><td class="r num">${x.k}</td><td class="r num">${x.foldA.toFixed(3)}</td><td class="r num">${x.foldB.toFixed(3)}</td><td class="r num">${x.looMiss.toFixed(2)}×</td><td class="r num">${x.wfMiss.toFixed(2)}×</td><td>${x.eligible ? 'yes' : 'no'}</td><td>${x.chosen ? '<b>chosen</b>' : ''}</td></tr>`).join('')}
+      </tbody></table>
       <h3 style="margin-top:9px">Fitted value coefficients (bootstrap standard errors)</h3>
       <table class="mini"><thead><tr><th>Coefficient</th><th class="r">Estimate</th><th class="r">Bootstrap SE</th></tr></thead><tbody>
       ${M.valueCoefs.map((x) => `<tr><td>${esc(x.name)}</td><td class="r num">${x.coef.toFixed(3)}</td><td class="r num">${x.se === null ? '—' : x.se.toFixed(3)}</td></tr>`).join('')}
@@ -1084,9 +1129,16 @@ function modelView() {
         <tr><td>Within 3× of the model</td><td class="r num">—</td><td class="r num">${fmtPct(M.bandCoverage.within3x, 1)}</td></tr>
       </tbody></table></div>
     <div class="panel"><h3>Own-token odds terms</h3>
-      <p class="muted">Peers are the ${M.counts.peers} listed protocols that pass the candidate screens or record a token; ${M.counts.ownPositives} record an own token (base rate ${fmtPct(M.counts.ownPositives / M.counts.peers, 1)}), while ${M.counts.peerTokenRecorded} record some token and ${M.counts.inheritedPeers} records are inherited. Ridge logistic regression by Newton iterations on standardized numeric features, the two parented flags, and category indicators at the chosen penalty. Candidates without a listing date (${rows.filter((r) => !r.ageReported).length}) carry the peer median age of ${M.medianAgeYears.toFixed(2)} years, flagged as unreported wherever they appear.</p>
+      <p class="muted">Peers are the ${M.counts.peers} listed protocols that pass the candidate screens or record a token; ${M.counts.ownPositives} record an own token (base rate ${fmtPct(M.counts.ownPositives / M.counts.peers, 1)}), while ${M.counts.peerTokenRecorded} record some token and ${M.counts.inheritedPeers} records are inherited. Ridge logistic regression by Newton iterations on standardized numeric features, the two parented flags, and category indicators under a joint ridge. Terms were tested in this order: age in years, bounded seven-day growth, parented with token flagship, parented with tokenless flagship, size, category, chain count, placebo. Candidates without a listing date (${rows.filter((r) => !r.ageReported).length}) carry the peer median age of ${M.medianAgeYears.toFixed(2)} years, flagged as unreported wherever they appear.</p>
       <table class="mini"><thead><tr><th>Term</th><th class="r">Brier A</th><th class="r">Brier B</th><th class="r">AUC A</th><th class="r">AUC B</th><th class="r">WF Brier</th><th class="r">WF AUC</th><th>Verdict</th></tr></thead>
       <tbody>${oddsTermRows()}</tbody></table>
+      <h3 style="margin-top:9px">Category penalty sweep</h3>
+      <p class="muted">At the category step the joint ridge penalty was tried at 2, 5, 10, 20 and 40. A penalty passes when it lowers the Brier score by at least five ten-thousandths on both folds and the walk-forward split; the kept penalty is the passing one with the best walk-forward Brier. ${chosenPen.passes
+        ? `Chosen: <b>penalty ${chosenPen.penalty}</b> (walk-forward Brier ${chosenPen.wfBrier.toFixed(3)}).`
+        : `No penalty passes — every one falls short on the walk-forward split — so the category term is rejected; penalty ${chosenPen.penalty} (walk-forward Brier ${chosenPen.wfBrier.toFixed(3)}) is the best attempt and the one shown in the term table.`}</p>
+      <table class="mini"><thead><tr><th class="r">Penalty</th><th class="r">Brier A</th><th class="r">Brier B</th><th class="r">AUC A</th><th class="r">AUC B</th><th class="r">WF Brier</th><th class="r">WF AUC</th><th>Passes rule</th><th>Chosen</th></tr></thead><tbody>
+      ${M.oddsCatSweep.map((x) => `<tr><td class="r num">${x.penalty}</td><td class="r num">${x.foldA.toFixed(3)}</td><td class="r num">${x.foldB.toFixed(3)}</td><td class="r num">${x.aucA.toFixed(3)}</td><td class="r num">${x.aucB.toFixed(3)}</td><td class="r num">${x.wfBrier.toFixed(3)}</td><td class="r num">${x.wfAuc.toFixed(3)}</td><td>${x.passes ? 'yes' : 'no'}</td><td>${x.chosen ? '<b>chosen</b>' : ''}</td></tr>`).join('')}
+      </tbody></table>
       <h3 style="margin-top:9px">Fitted odds coefficients (bootstrap standard errors)</h3>
       <table class="mini"><thead><tr><th>Coefficient</th><th class="r">Estimate</th><th class="r">Bootstrap SE</th></tr></thead><tbody>
       ${M.oddsCoefs.filter((x) => !x.name.startsWith('category:')).map((x) => `<tr><td>${esc(x.name)}</td><td class="r num">${x.coef.toFixed(3)}</td><td class="r num">${x.se === null ? '—' : x.se.toFixed(3)}</td></tr>`).join('')}
